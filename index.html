@@ -516,7 +516,7 @@ details.help pre{font:12.5px/1.5 var(--f-mono);background:var(--surface-2);borde
 <script>
 'use strict';
 /* =====================================================================
-   Programare Melodii — setlists, game, voci, acorduri. Date criptate în JSONBin.
+   Programare Melodii — setlists, game, voci, acorduri. Date criptate în GitHub sau JSONBin.
    ===================================================================== */
 
 // ---------- small helpers ----------
@@ -871,7 +871,7 @@ async function sealEnvelope(state, rev, key, wk = sync.wk) {
 async function openEnvelope(env, key) {
   let pt;
   try { pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(env.iv) }, key, unb64(env.ct)); }
-  catch (e) { throw new Error('The JSONBin data cannot be decrypted with this access code.'); }
+  catch (e) { throw new Error('The saved data cannot be decrypted with this access code.'); }
   const bytes = new Uint8Array(pt);
   if (env.z) { if (!window.LZString) throw new Error('The decompression library did not load. Check your internet connection.'); return JSON.parse(LZString.decompressFromUint8Array(bytes)); }
   return JSON.parse(dec.decode(bytes));
@@ -906,6 +906,73 @@ async function jbCreate(c, body) {
   return r.metadata.id;
 }
 
+// ---------- GitHub (a private repository holds one encrypted file) ----------
+const GH_API = 'https://api.github.com';
+const GH_PATH = 'programare-melodii.json';
+const ghSha = {};                                   // current file version per repository, needed to overwrite it
+const ghKey = c => `${c.owner}/${c.repo}`;
+const ghUrl = c => `${GH_API}/repos/${encodeURIComponent(c.owner)}/${encodeURIComponent(c.repo)}/contents/${GH_PATH}`;
+async function ghFetch(c, url, opt = {}) {
+  try { return await fetch(url, { cache: 'no-store', ...opt, headers: { Authorization: 'Bearer ' + c.token, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', ...(opt.headers || {}) } }); }
+  catch (e) { throw new Error('Cannot connect to GitHub. Check your internet connection.'); }
+}
+async function ghErr(r, c) {
+  let m = ''; try { m = (await r.json()).message || ''; } catch (e) {}
+  const map = {
+    401: 'The GitHub token is not valid or has expired. Create a new token and connect again',
+    403: /rate limit/i.test(m) ? 'GitHub is limiting requests right now. Try again in a few minutes' : `The token cannot write to ${c.repo || 'this repository'}. In the token settings, give it “Contents: Read and write”`,
+    404: `Repository “${c.owner ? ghKey(c) : c.repo}” not found. Check the name, and that the token was given access to it`,
+    409: 'The file changed on GitHub at the same moment',
+    422: 'GitHub rejected the save',
+  };
+  const e = new Error((map[r.status] || 'GitHub error ' + r.status) + '.'); e.status = r.status; return e;
+}
+// "melodii-data", "name/melodii-data" or a github.com link → owner + repo (owner looked up from the token if missing)
+async function ghResolve(token, input) {
+  let t = (input || '').trim().replace(/^https?:\/\/(www\.)?github\.com\//i, '').replace(/\.git$/i, '').replace(/\/+$/, '');
+  let [owner, repo] = t.includes('/') ? t.split('/').slice(0, 2) : ['', t];
+  if (!repo) throw new Error('Enter the name of your private repository.');
+  if (!owner) {
+    const r = await ghFetch({ token }, `${GH_API}/user`);
+    if (!r.ok) throw await ghErr(r, { repo });
+    owner = (await r.json()).login;
+  }
+  return { owner, repo };
+}
+async function ghGet(c) {
+  const r = await ghFetch(c, ghUrl(c));
+  if (r.status === 404) {
+    const rr = await ghFetch(c, `${GH_API}/repos/${encodeURIComponent(c.owner)}/${encodeURIComponent(c.repo)}`);
+    if (rr.ok) { ghSha[ghKey(c)] = null; return null; }     // repository exists, file not created yet
+    throw await ghErr(rr, c);
+  }
+  if (!r.ok) throw await ghErr(r, c);
+  const j = await r.json();
+  ghSha[ghKey(c)] = j.sha;
+  let text;
+  if (j.content && j.encoding === 'base64') text = atob(j.content.replace(/\s/g, ''));
+  else {                                                     // files over 1 MB come without content: ask for the raw file
+    const rr = await ghFetch(c, ghUrl(c), { headers: { Accept: 'application/vnd.github.raw+json' } });
+    if (!rr.ok) throw await ghErr(rr, c);
+    text = await rr.text();
+  }
+  return JSON.parse(text);
+}
+async function ghPut(c, env) {
+  const body = { message: `Programare Melodii · save #${env.rev}`, content: btoa(JSON.stringify(env)) };
+  if (ghSha[ghKey(c)]) body.sha = ghSha[ghKey(c)];
+  const r = await ghFetch(c, ghUrl(c), { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  if (!r.ok) throw await ghErr(r, c);
+  const j = await r.json(); ghSha[ghKey(c)] = j.content && j.content.sha;
+}
+// one interface for both places the encrypted data can live
+const STORES = {
+  jsonbin: { name: 'JSONBin', get: c => jbGet(c), put: (c, env) => jbPut(c, env) },
+  github: { name: 'GitHub', get: c => ghGet(c), put: (c, env) => ghPut(c, env) },
+};
+const store = c => STORES[(c && c.provider) || 'jsonbin'];
+const storeName = (c = sync.creds) => store(c).name;
+
 // ---------- save / load ----------
 async function save(force = false) {
   clearTimeout(sync.timer);
@@ -919,13 +986,18 @@ async function save(force = false) {
   sync.saving = true; sync.error = null; updateStatus();
   let ok = false;
   try {
-    if (!force) {
-      const remote = await jbGet(sync.creds);
+    const st = store(sync.creds);
+    if (!force || sync.creds.provider === 'github') {
+      const remote = await st.get(sync.creds);
       const rrev = (remote && remote.rev) || 0;
-      if (rrev !== sync.rev) { sync.saving = false; updateStatus(); conflict(remote); return false; }
+      if (!force && rrev !== sync.rev) { sync.saving = false; updateStatus(); conflict(remote); return false; }
     }
     const env = await sealEnvelope(S, sync.rev + 1, sync.dataKey);
-    await jbPut(sync.creds, env);
+    try { await st.put(sync.creds, env); }
+    catch (e) {
+      if (e.status === 409) { const remote = await st.get(sync.creds); sync.saving = false; updateStatus(); conflict(remote); return false; }
+      throw e;
+    }
     sync.rev = env.rev; sync.lastSaved = new Date();
     lsSet('pm.cache', JSON.stringify(env));
     if (changeSeq === seq) sync.dirty = false;
@@ -936,7 +1008,7 @@ async function save(force = false) {
   return ok;
 }
 async function conflict(remote) {
-  const v = await ask({ title: 'Someone else saved in the meantime', text: 'The data in JSONBin changed on another device after you opened it. Choose which version to keep.', ok: 'Keep my version', alt: 'Load their version', cancel: 'Cancel' });
+  const v = await ask({ title: 'Someone else saved in the meantime', text: `The data in ${storeName()} changed on another device after you opened it. Choose which version to keep.`, ok: 'Keep my version', alt: 'Load their version', cancel: 'Cancel' });
   if (v === true) save(true);
   else if (v === 'alt') { await loadEnvelope(remote); sync.dirty = false; renderShell(); toast('Loaded the latest saved version.'); }
 }
@@ -1005,26 +1077,51 @@ function secureOk() {
 }
 function setupForm({ onDone, migrate = false }) {
   const err = h('p', { class: 'err-text', hidden: true });
+  let provider = 'github';
+  // GitHub
+  const repo = h('input', { class: 'input', id: 'su-repo', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', placeholder: 'melodii-data' });
+  const token = h('input', { class: 'input', id: 'su-token', type: 'password', autocomplete: 'off', placeholder: 'github_pat_…' });
+  const ghBox = h('div', { style: 'display:flex;flex-direction:column;gap:12px' },
+    h('label', { class: 'field' }, h('span', {}, 'Private repository'), repo),
+    h('label', { class: 'field' }, h('span', {}, 'Access token'), token),
+    h('p', { class: 'hint' }, 'Create the repository as Private, then a fine-grained token (GitHub → Settings → Developer settings → Fine-grained tokens) with access to only that repository and “Contents: Read and write”. Already set up? Enter the same repository, token and team password to reopen your data from any device.'));
+  // JSONBin
   const key = h('input', { class: 'input', id: 'su-key', type: 'password', autocomplete: 'off', placeholder: '$2a$10$…' });
   const ktype = h('select', { class: 'select', id: 'su-ktype' }, h('option', { value: 'master' }, 'X-Master-Key'), h('option', { value: 'access' }, 'X-Access-Key'));
   const bin = h('input', { class: 'input', id: 'su-bin', autocomplete: 'off', placeholder: 'Optional with a Master Key' });
-  const pw = h('input', { class: 'input', id: 'su-pw', type: 'password', autocomplete: 'new-password' });
-  const pw2 = h('input', { class: 'input', id: 'su-pw2', type: 'password', autocomplete: 'new-password' });
-  const go = h('button', { class: 'btn btn-primary', type: 'submit' }, ic('lock'), migrate ? 'Connect and move my data' : 'Connect');
-  const form = h('form', { class: 'stack-f', style: 'display:flex;flex-direction:column;gap:12px', onsubmit: async e => {
-    e.preventDefault(); err.hidden = true;
-    const msg = !key.value.trim() ? 'Enter the API key from your JSONBin account.' : pw.value.length < 8 ? 'The team password needs at least 8 characters.' : pw.value !== pw2.value ? 'The two passwords do not match.' : '';
-    if (msg) { err.textContent = msg; err.hidden = false; return; }
-    go.disabled = true; go.lastChild.textContent = ' Connecting…';
-    try { const r = await connect({ apiKey: key.value.trim(), keyType: ktype.value, binId: bin.value.trim(), pw: pw.value, data: migrate ? S : null }); onDone(r); }
-    catch (ex) { err.textContent = ex.message; err.hidden = false; go.disabled = false; go.lastChild.textContent = migrate ? 'Connect and move my data' : 'Connect'; }
-  } },
+  const jbBox = h('div', { style: 'display:flex;flex-direction:column;gap:12px', hidden: true },
     h('div', { style: 'display:grid;grid-template-columns:minmax(0,1fr) 150px;gap:10px' }, h('label', { class: 'field' }, h('span', {}, 'JSONBin API key'), key), h('label', { class: 'field' }, h('span', {}, 'Key type'), ktype)),
     h('label', { class: 'field' }, h('span', {}, 'Bin ID (optional)'), bin),
+    h('p', { class: 'hint' }, 'Find the key at jsonbin.io → API Keys. Already set up before? Enter the same Master Key and team password; your data is found automatically (with an Access Key, also enter the Bin ID).'));
+  const pw = h('input', { class: 'input', id: 'su-pw', type: 'password', autocomplete: 'new-password' });
+  const pw2 = h('input', { class: 'input', id: 'su-pw2', type: 'password', autocomplete: 'new-password' });
+  const label = () => migrate ? 'Connect and move my data' : 'Connect';
+  const go = h('button', { class: 'btn btn-primary', type: 'submit' }, ic('lock'), label());
+  const seg = h('div', { class: 'seg' });
+  const paintSeg = () => {
+    seg.replaceChildren(...[['github', 'GitHub (private repo)'], ['jsonbin', 'JSONBin']].map(([k, l]) => h('button', { type: 'button', class: provider === k ? 'on' : '', onclick: () => { provider = k; ghBox.hidden = k !== 'github'; jbBox.hidden = k !== 'jsonbin'; err.hidden = true; paintSeg(); } }, l)));
+  };
+  paintSeg();
+  return h('form', { style: 'display:flex;flex-direction:column;gap:12px', onsubmit: async e => {
+    e.preventDefault(); err.hidden = true;
+    const msg = provider === 'github' ? (!repo.value.trim() ? 'Enter the name of your private repository.' : !token.value.trim() ? 'Paste the access token from GitHub.' : '')
+      : (!key.value.trim() ? 'Enter the API key from your JSONBin account.' : '');
+    const pmsg = msg || (pw.value.length < 8 ? 'The team password needs at least 8 characters.' : pw.value !== pw2.value ? 'The two passwords do not match.' : '');
+    if (pmsg) { err.textContent = pmsg; err.hidden = false; return; }
+    go.disabled = true; go.lastChild.textContent = ' Connecting…';
+    try {
+      const opts = provider === 'github'
+        ? { provider, token: token.value.trim(), ...(await ghResolve(token.value.trim(), repo.value)) }
+        : { provider, apiKey: key.value.trim(), keyType: ktype.value, binId: bin.value.trim() };
+      const r = await connect({ ...opts, pw: pw.value, data: migrate ? S : null }); onDone(r);
+    }
+    catch (ex) { err.textContent = ex.message; err.hidden = false; go.disabled = false; go.lastChild.textContent = label(); }
+  } },
+    h('div', { class: 'field' }, h('span', {}, 'Where to keep the data'), seg),
+    ghBox, jbBox,
     h('div', { style: 'display:grid;grid-template-columns:1fr 1fr;gap:10px' }, h('label', { class: 'field' }, h('span', {}, 'Team password'), pw), h('label', { class: 'field' }, h('span', {}, 'Repeat password'), pw2)),
-    h('p', { class: 'hint' }, 'Find the key at jsonbin.io → API Keys. Already set up before? Enter the same Master Key and team password; your data is found and reopened automatically (with an Access Key, also enter the Bin ID). Everything is stored encrypted; without the password nobody can read it, not even JSONBin.'),
+    h('p', { class: 'hint' }, 'Everything is encrypted on this device before it is saved; without the team password nobody can read it, not even GitHub or JSONBin.'),
     err, h('div', { class: 'btn-row' }, go));
-  return form;
 }
 // lists the account's bins (Master Key only), newest first, and returns the first app bin the password opens
 async function findTeamBin(creds, pw) {
@@ -1048,23 +1145,28 @@ async function findTeamBin(creds, pw) {
   }
   return null;
 }
-async function connect({ apiKey, keyType, binId, pw, data }) {
+async function connect(opts) {
+  const { provider = 'jsonbin', pw, data } = opts;
   const dataKeyB64 = b64(crypto.getRandomValues(new Uint8Array(32)));
-  const creds = { apiKey, keyType, binId, dataKey: dataKeyB64 };
+  const creds = provider === 'github'
+    ? { provider, owner: opts.owner, repo: opts.repo, token: opts.token, dataKey: dataKeyB64 }
+    : { apiKey: opts.apiKey, keyType: opts.keyType, binId: opts.binId, dataKey: dataKeyB64 };
+  const st = store(creds);
   const key = await importDataKey(dataKeyB64);
   let state = data ? JSON.parse(JSON.stringify(data)) : null;
-  // Master Key without a Bin ID: look for this app's bin in the account and try the password on it
-  if (!binId && keyType === 'master') {
+  // JSONBin Master Key without a Bin ID: look for this app's bin in the account and try the password on it
+  if (provider === 'jsonbin' && !creds.binId && creds.keyType === 'master') {
     const found = await findTeamBin(creds, pw);
-    if (found) { binId = creds.binId = found; }
+    if (found) creds.binId = found;
   }
-  if (binId) {
-    const rec = await jbGet(creds);
+  const hasPlace = provider === 'github' || !!creds.binId;
+  if (hasPlace) {
+    const rec = await st.get(creds);
     if (rec && rec.ct) {
-      // existing team bin: reopen it with the team password
-      if (!rec.wk) throw new Error('This bin was created by an older version and can only be opened with the access code (“I have an access code”).');
+      // existing team data: reopen it with the team password
+      if (!rec.wk) throw new Error('This data was saved by an older version and can only be opened with the access code (“I have an access code”).');
       let dk;
-      try { dk = (await openCreds(rec.wk, pw)).k; } catch (e) { throw new Error('This bin is locked with a different team password.'); }
+      try { dk = (await openCreds(rec.wk, pw)).k; } catch (e) { throw new Error(`The data in ${st.name} is locked with a different team password.`); }
       creds.dataKey = dk;
       Object.assign(sync, { mode: 'cloud', creds, dataKey: await importDataKey(dk), wk: rec.wk, dirty: false, error: null, lastSaved: new Date() });
       await loadEnvelope(rec);
@@ -1076,7 +1178,7 @@ async function connect({ apiKey, keyType, binId, pw, data }) {
   state = state || seed();
   const wk = await sealCreds({ k: dataKeyB64 }, pw);
   const env = await sealEnvelope(state, 1, key, wk);
-  if (binId) await jbPut(creds, env); else creds.binId = await jbCreate(creds, env);
+  if (hasPlace) await st.put(creds, env); else creds.binId = await jbCreate(creds, env);
   lsSet('pm.creds', JSON.stringify(await sealCreds(creds, pw)));
   lsSet('pm.cache', JSON.stringify(env)); lsDel('pm.mode'); lsDel('pm.local');
   Object.assign(sync, { mode: 'cloud', creds, dataKey: key, wk, remoteWk: true, rev: 1, dirty: false, error: null, lastSaved: new Date() });
@@ -1084,7 +1186,7 @@ async function connect({ apiKey, keyType, binId, pw, data }) {
 }
 function showSetup(tab = 'nou') {
   if (!secureOk()) return;
-  const body = tab === 'nou' ? setupForm({ onDone: r => { startApp(); toast(r === 'reopened' ? 'Welcome back. Your data was loaded from JSONBin.' : 'Connected. Data is saved encrypted in JSONBin.'); } }) : joinForm();
+  const body = tab === 'nou' ? setupForm({ onDone: r => { startApp(); toast(r === 'reopened' ? `Welcome back. Your data was loaded from ${storeName()}.` : `Connected. Data is saved encrypted in ${storeName()}.`); } }) : joinForm();
   gate(h('div', { class: 'gate-card' },
     h('h2', {}, tab === 'nou' ? 'Set up your team' : 'Join with the team code'),
     h('div', { class: 'seg' },
@@ -1137,18 +1239,18 @@ function showLock(msg) {
     h('h2', {}, 'Enter the team password'),
     h('label', { class: 'field' }, h('span', {}, 'Password'), pw), err,
     h('div', { class: 'btn-row' }, go),
-    h('div', { class: 'gate-foot' }, 'Different account or code?', h('button', { type: 'button', class: 'link', onclick: async () => { if (await ask({ title: 'Reset this device?', text: 'This removes the access code saved in this browser. The data in JSONBin is not touched.', ok: 'Reset', cancel: 'Cancel', danger: true })) { lsDel('pm.creds'); lsDel('pm.cache'); showSetup('cod'); } } }, 'Reset this device'))));
+    h('div', { class: 'gate-foot' }, 'Different account or code?', h('button', { type: 'button', class: 'link', onclick: async () => { if (await ask({ title: 'Reset this device?', text: 'This removes the access code saved in this browser. The saved team data is not touched.', ok: 'Reset', cancel: 'Cancel', danger: true })) { lsDel('pm.creds'); lsDel('pm.cache'); showSetup('cod'); } } }, 'Reset this device'))));
   setTimeout(() => pw.focus(), 30);
 }
 async function enterCloud(creds) {
   sync.creds = creds; sync.dataKey = await importDataKey(creds.dataKey); sync.mode = 'cloud'; sync.error = null;
   let migrate = false;
-  try { migrate = await loadEnvelope(await jbGet(creds)); sync.lastSaved = new Date(); }
+  try { migrate = await loadEnvelope(await store(creds).get(creds)); sync.lastSaved = new Date(); }
   catch (e) {
     const cache = ls('pm.cache');
     if (!cache || /decrypt/.test(e.message)) throw e;
     await loadEnvelope(JSON.parse(cache)); sync.error = e.message;
-    toast('Could not reach JSONBin. Showing the last copy saved on this device.', 'err', 7000);
+    toast(`Could not reach ${storeName(creds)}. Showing the last copy saved on this device.`, 'err', 7000);
   }
   startApp();
   if (migrate || !sync.remoteWk) markDirty();   // older bins get the password-recovery key on the next save
@@ -1190,7 +1292,7 @@ function renderShell() {
       h('div', { class: 'hdr-right' },
         h('button', { class: 'status', id: 'status', title: 'Save now (Ctrl+S)', onclick: () => save() }),
         sync.mode === 'cloud' && h('button', { class: 'icon-btn on-chrome', title: 'Lock', 'aria-label': 'Lock', onclick: lockNow }, ic('lock'))))),
-    sync.mode === 'local' && h('div', { class: 'banner' }, h('div', {}, 'Local mode: data stays in this browser only and is lost if you use a private/incognito window.', h('button', { class: 'link', onclick: () => go('setari') }, 'Connect JSONBin'))),
+    sync.mode === 'local' && h('div', { class: 'banner' }, h('div', {}, 'Local mode: data stays in this browser only and is lost if you use a private/incognito window.', h('button', { class: 'link', onclick: () => go('setari') }, 'Set up sync'))),
     h('main', { class: 'main', id: 'main' }));
   renderView();
 }
@@ -1590,18 +1692,19 @@ function viewSettings() {
   const cards = [];
   if (sync.mode === 'cloud') {
     const c = sync.creds;
-    cards.push(h('div', { class: 'panel' }, h('h3', {}, 'JSONBin sync'),
+    const gh = c.provider === 'github', mask = k => k.slice(0, 11) + '…' + k.slice(-4);
+    cards.push(h('div', { class: 'panel' }, h('h3', {}, `${storeName()} sync`),
       h('dl', { class: 'kv' },
         h('dt', {}, 'Status'), h('dd', {}, sync.error ? sync.error : sync.dirty ? 'Unsaved changes' : 'Everything is saved'),
-        h('dt', {}, 'Bin ID'), h('dd', {}, c.binId),
-        h('dt', {}, 'Key'), h('dd', {}, (c.keyType === 'access' ? 'X-Access-Key ' : 'X-Master-Key ') + c.apiKey.slice(0, 7) + '…' + c.apiKey.slice(-4)),
+        ...(gh ? [h('dt', {}, 'Repository'), h('dd', {}, ghKey(c) + ' (private)'), h('dt', {}, 'File'), h('dd', {}, GH_PATH), h('dt', {}, 'Token'), h('dd', {}, mask(c.token))]
+          : [h('dt', {}, 'Bin ID'), h('dd', {}, c.binId), h('dt', {}, 'Key'), h('dd', {}, (c.keyType === 'access' ? 'X-Access-Key ' : 'X-Master-Key ') + c.apiKey.slice(0, 7) + '…' + c.apiKey.slice(-4))]),
         h('dt', {}, 'Version'), h('dd', {}, '#' + sync.rev + (sync.lastSaved ? ' · ' + hhmm(sync.lastSaved) : '')),
-        h('dt', {}, 'Encryption'), h('dd', {}, 'AES-256-GCM; JSONBin only sees ciphertext')),
+        h('dt', {}, 'Encryption'), h('dd', {}, `AES-256-GCM; ${storeName()} only sees ciphertext`)),
       h('div', { class: 'btn-row' },
         h('button', { class: 'btn btn-primary', onclick: () => save() }, ic('upload', 'sm'), 'Save now'),
         h('button', { class: 'btn', onclick: async () => {
-          if (sync.dirty && !(await ask({ title: 'Reload from JSONBin?', text: 'Unsaved changes on this device will be lost.', ok: 'Reload', cancel: 'Cancel', danger: true }))) return;
-          try { await loadEnvelope(await jbGet(sync.creds)); sync.dirty = false; sync.error = null; sync.lastSaved = new Date(); renderShell(); toast('Loaded the latest version.'); } catch (e) { toast(e.message, 'err'); }
+          if (sync.dirty && !(await ask({ title: `Reload from ${storeName()}?`, text: 'Unsaved changes on this device will be lost.', ok: 'Reload', cancel: 'Cancel', danger: true }))) return;
+          try { await loadEnvelope(await store(sync.creds).get(sync.creds)); sync.dirty = false; sync.error = null; sync.lastSaved = new Date(); renderShell(); toast('Loaded the latest version.'); } catch (e) { toast(e.message, 'err'); }
         } }, ic('sync', 'sm'), 'Reload'))));
     const code = accessCode(JSON.parse(ls('pm.creds')));
     const pwErr = h('p', { class: 'err-text', hidden: true });
@@ -1621,12 +1724,15 @@ function viewSettings() {
         h('div', { class: 'lbl' }, 'Change password'),
         h('div', { class: 'grid-f' }, h('label', { class: 'field' }, h('span', {}, 'Current password'), cur), h('label', { class: 'field' }, h('span', {}, 'New password'), n1), h('label', { class: 'field' }, h('span', {}, 'Repeat'), n2)),
         pwErr,
-        h('p', { class: 'hint' }, 'After the change, reopening from a new browser (API key + Bin ID) needs the new password. Old access codes keep working with the old password; to fully revoke someone, create a new key in JSONBin.'),
+        h('p', { class: 'hint' }, 'After the change, reopening from a new device needs the new password. Old access codes keep working with the old password; to fully revoke someone, create a new token (GitHub) or key (JSONBin) and connect again.'),
         h('div', { class: 'btn-row' }, h('button', { class: 'btn', type: 'submit' }, 'Change password')))));
+    cards.push(h('div', { class: 'panel' }, h('h3', {}, 'Move to another storage'),
+      h('p', { class: 'hint' }, `Copies all current data to a new place, e.g. from ${gh ? 'GitHub to another repository' : 'JSONBin to a private GitHub repository'}. Afterwards, send the team the new access code from Team access. The old copy stays where it was until you delete it.`),
+      setupForm({ migrate: true, onDone: r => { renderShell(); toast(r === 'reopened' ? `That place already had team data, so it was loaded instead.` : `Done: your data is now in ${storeName()}.`); } })));
   } else {
-    cards.push(h('div', { class: 'panel' }, h('h3', {}, 'Connect JSONBin'),
-      h('p', { class: 'hint' }, 'Your current data moves into a private, encrypted bin that the whole team can open with the password.'),
-      setupForm({ migrate: true, onDone: r => { renderShell(); toast(r === 'reopened' ? 'This bin already had team data, so it was loaded instead of your local data.' : 'Done: your data is now in JSONBin.'); } })));
+    cards.push(h('div', { class: 'panel' }, h('h3', {}, 'Set up sync'),
+      h('p', { class: 'hint' }, 'Your current data moves into encrypted storage (a private GitHub repository or JSONBin) that the whole team can open with the password.'),
+      setupForm({ migrate: true, onDone: r => { renderShell(); toast(r === 'reopened' ? 'That place already had team data, so it was loaded instead of your local data.' : `Done: your data is now in ${storeName()}.`); } })));
   }
   cards.push(h('div', { class: 'panel' }, h('h3', {}, 'Appearance'),
     h('div', { class: 'seg' }, [['auto', 'System'], ['light', 'Light'], ['dark', 'Dark']].map(([k, l]) => h('button', { class: theme === k ? 'on' : '', onclick: () => { lsSet('pm.theme', k); applyTheme(); renderView(); } }, l)))));
@@ -1652,7 +1758,7 @@ function viewSettings() {
         h('div', { class: 'btn-row' },
           h('button', { class: 'btn', onclick: lockNow }, ic('lock', 'sm'), 'Lock now'),
           h('button', { class: 'btn btn-danger', onclick: async () => {
-            if (!(await ask({ title: 'Disconnect this device?', text: 'This removes the access code and the local copy. The data in JSONBin stays; you can join again with the code and password.', ok: 'Disconnect', cancel: 'Cancel', danger: true }))) return;
+            if (!(await ask({ title: 'Disconnect this device?', text: 'This removes the access code and the local copy. The team data stays where it is; you can join again with the code and password.', ok: 'Disconnect', cancel: 'Cancel', danger: true }))) return;
             if (sync.dirty) await save();
             lsDel('pm.creds'); lsDel('pm.cache'); S = null; Object.assign(sync, { mode: null, creds: null, dataKey: null, wk: null, dirty: false }); $('#app').replaceChildren(); showSetup('cod');
           } }, 'Disconnect'))]
@@ -1661,7 +1767,7 @@ function viewSettings() {
           if (!(await ask({ title: 'Leave local mode?', text: 'Local data stays in the browser until you clear it; you go back to the setup screen.', ok: 'Leave', cancel: 'Cancel' }))) return;
           lsDel('pm.mode'); S = null; sync.mode = null; $('#app').replaceChildren(); showSetup();
         } }, 'Leave local mode'))]));
-  return h('div', {}, h('div', { class: 'page-head' }, h('div', {}, h('h1', { class: 'h1' }, 'Settings'), h('p', { class: 'lede' }, sync.mode === 'cloud' ? 'Encrypted auto-save to JSONBin' : 'Local mode'))), h('div', { class: 'set' }, cards));
+  return h('div', {}, h('div', { class: 'page-head' }, h('div', {}, h('h1', { class: 'h1' }, 'Settings'), h('p', { class: 'lede' }, sync.mode === 'cloud' ? `Encrypted auto-save to ${storeName()}` : 'Local mode'))), h('div', { class: 'set' }, cards));
 }
 async function copyText(t, el) {
   try { await navigator.clipboard.writeText(t); toast('Code copied.'); }
